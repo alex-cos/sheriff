@@ -2,6 +2,7 @@ package processes
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/shirou/gopsutil/v4/process"
 )
@@ -60,10 +61,5 @@ func GetProcesses() ([]*ProcessInfo, error) {
 // HasToBeFiltered checks whether a process name matches the platform-specific
 // FILTERED list of system processes to exclude from enumeration results.
 func HasToBeFiltered(name string) bool {
-	for _, f := range FILTERED {
-		if f == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(FILTERED, name)
 }
