@@ -2,20 +2,28 @@ package nodes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/alex-cos/sheriff/config"
-	"github.com/shirou/gopsutil/v4/process"
 )
 
-// ServiceNode represents a single service within a dependency tree. Each node
+// killTimeout bounds the wait for a process to exit once it has been killed.
+const killTimeout = 5 * time.Second
+
+// ServiceNode represents a single service within a dependency graph. Each node
 // holds a command to run, configuration for retries and restart policies,
-// and references to its parent and children.
+// and references to its dependencies (Children). A dependency shared by several
+// services appears in the Children of each of them; Parent is the last one
+// which declared it.
 type ServiceNode struct {
 	Name        string
 	Command     string
@@ -25,8 +33,10 @@ type ServiceNode struct {
 	Children    []*ServiceNode
 	RestartDeps bool
 	cmd         *exec.Cmd
+	done        chan struct{} // closed once the process of cmd has exited
 	logger      *slog.Logger
-	mu          sync.Mutex
+	mu          sync.Mutex // protects the node state
+	opMu        sync.Mutex // serializes Start, Stop and RestartStopped
 }
 
 // NewNode creates a standalone ServiceNode with the given name, command, and
@@ -48,9 +58,8 @@ func NewNode(name, command string, arguments []string, maxRetries int) *ServiceN
 	return node
 }
 
-// NewServiceNodes builds a service tree from a Config. The root node is a
-// virtual parent for all top-level services. It detects cyclic dependencies
-// and logs parent reassignments when a service is moved under a dependent.
+// NewServiceNodes builds a service graph from a Config. The root node is a
+// virtual parent for all top-level services. It detects cyclic dependencies.
 func NewServiceNodes(logger *slog.Logger, config *config.Config) (*ServiceNode, error) {
 	root := NewNode("**root**", "", []string{}, 0)
 	root.logger = logger.With(slog.String("name", "**root**"))
@@ -86,9 +95,8 @@ func NewServiceNodes(logger *slog.Logger, config *config.Config) (*ServiceNode, 
 					fmt.Errorf("detected cyclic dependency between '%s' and '%s' services", node.Name, child.Name)
 			}
 			if child.Parent != nil {
-				child.logger.Warn("reassigning parent",
-					slog.String("oldParent", child.Parent.Name),
-					slog.String("newParent", node.Name),
+				child.logger.Debug("dependency is shared",
+					slog.String("dependent", node.Name),
 				)
 			}
 			node.Add(child)
@@ -154,100 +162,62 @@ func (node *ServiceNode) Find(name string) *ServiceNode {
 	return nil
 }
 
-// Start launches the service and all its children recursively.
-// Children are started before their parent to honour dependency ordering.
+// Start launches the service and all its dependencies, each one once.
+// Dependencies are started before the services which depend on them.
 func (node *ServiceNode) Start(ctx context.Context) error {
-	node.mu.Lock()
-	defer node.mu.Unlock()
+	node.opMu.Lock()
+	defer node.opMu.Unlock()
 
-	for _, child := range node.Children {
-		err := child.Start(ctx)
+	for _, n := range node.ordered() {
+		err := n.startSelf(ctx)
 		if err != nil {
 			return err
 		}
-	}
-	if node.Command != "" {
-		return node.start(ctx)
 	}
 
 	return nil
 }
 
-// Stop terminates the service and all its children. It attempts a graceful
-// terminate first and falls back to Kill if the context expires.
+// Stop terminates the service and all its dependencies, in reverse starting
+// order: a service is stopped before the ones it depends on. It attempts a
+// graceful terminate first and falls back to Kill if the context expires. Once
+// it has expired, the remaining services are killed immediately.
 func (node *ServiceNode) Stop(ctx context.Context) {
-	node.mu.Lock()
-	defer node.mu.Unlock()
+	node.opMu.Lock()
+	defer node.opMu.Unlock()
 
-	select {
-	case <-ctx.Done():
-		return
-	default:
-	}
-
-	node.stop(ctx)
-	for _, child := range node.Children {
-		child.Stop(ctx)
+	for _, n := range slices.Backward(node.ordered()) {
+		n.stopSelf(ctx)
 	}
 }
 
-// RestartStopped recursively checks all services. Any service whose process
-// has exited is restarted. When RestartDeps is enabled, the whole sub-tree is
-// stopped and re-started to ensure dependency consistency.
+// RestartStopped checks the service and all its dependencies. Any service whose
+// process has exited is restarted. When RestartDeps is enabled, its
+// dependencies are stopped and re-started too, to ensure dependency
+// consistency.
 func (node *ServiceNode) RestartStopped(ctx context.Context) {
-	node.mu.Lock()
-	for _, child := range node.Children {
-		child.RestartStopped(ctx)
+	node.opMu.Lock()
+	defer node.opMu.Unlock()
+
+	for _, n := range node.ordered() {
+		n.restartIfStopped(ctx)
 	}
-	if node.Command == "" || node.isRunning() {
-		node.mu.Unlock()
-		return
-	}
-	node.logger.Warn("service is not running, restarting")
-	if node.RestartDeps {
-		node.stop(ctx)
-		for _, child := range node.Children {
-			child.Stop(ctx)
-		}
-		for _, child := range node.Children {
-			err := child.Start(ctx)
-			if err != nil {
-				child.logger.Error("failed to restart", slog.String("error", err.Error()))
-			}
-		}
-		err := node.start(ctx)
-		if err != nil {
-			node.logger.Error("failed to restart", slog.String("error", err.Error()))
-		}
-	} else {
-		err := node.start(ctx)
-		if err != nil {
-			node.logger.Error("failed to restart", slog.String("error", err.Error()))
-		}
-	}
-	node.mu.Unlock()
 }
 
-// Status returns the total number of direct children and how many are running.
+// Status returns the total number of dependencies, direct or not, and how many
+// are running. Shared dependencies are counted once.
 func (node *ServiceNode) Status() (int, int) {
-	node.mu.Lock()
-	children := make([]*ServiceNode, len(node.Children))
-	copy(children, node.Children)
-	node.mu.Unlock()
+	list := node.ordered()
+	dependencies := list[:len(list)-1]
 
-	total := 0
 	running := 0
-	for _, child := range children {
-		total++
-		if child.IsRunning() {
+	for _, dep := range dependencies {
+		if dep.IsRunning() {
 			running++
 		}
-		t, r := child.Status()
-		total += t
-		running += r
 	}
 
-	return total, running
+	return len(dependencies), running
 }
 
 // IsRunning reports whether the underlying OS process is still alive.
@@ -260,6 +230,80 @@ func (node *ServiceNode) IsRunning() bool {
 
 // Non Exported methods
 
+// ordered returns the node and all its dependencies, each exactly once, every
+// dependency being listed before its dependents. The node itself comes last.
+func (node *ServiceNode) ordered() []*ServiceNode {
+	var (
+		list  []*ServiceNode
+		visit func(*ServiceNode)
+	)
+	seen := map[*ServiceNode]bool{}
+	visit = func(n *ServiceNode) {
+		if seen[n] {
+			return
+		}
+		seen[n] = true
+
+		n.mu.Lock()
+		children := slices.Clone(n.Children)
+		n.mu.Unlock()
+
+		for _, child := range children {
+			visit(child)
+		}
+		list = append(list, n)
+	}
+	visit(node)
+
+	return list
+}
+
+// startSelf starts the process of this node only.
+func (node *ServiceNode) startSelf(ctx context.Context) error {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+
+	if node.Command == "" {
+		return nil
+	}
+
+	return node.start(ctx)
+}
+
+// stopSelf stops the process of this node only.
+func (node *ServiceNode) stopSelf(ctx context.Context) {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+
+	node.stop(ctx)
+}
+
+func (node *ServiceNode) restartIfStopped(ctx context.Context) {
+	if node.Command == "" || node.IsRunning() {
+		return
+	}
+	node.logger.Warn("service is not running, restarting")
+
+	if node.RestartDeps {
+		list := node.ordered()
+		dependencies := list[:len(list)-1]
+		for _, dep := range slices.Backward(dependencies) {
+			dep.stopSelf(ctx)
+		}
+		for _, dep := range dependencies {
+			dep.restart(ctx)
+		}
+	}
+	node.restart(ctx)
+}
+
+func (node *ServiceNode) restart(ctx context.Context) {
+	err := node.startSelf(ctx)
+	if err != nil {
+		node.logger.Error("failed to restart", slog.String("error", err.Error()))
+	}
+}
+
 func (node *ServiceNode) getPID() *int32 {
 	if node.cmd == nil {
 		return nil
@@ -270,20 +314,15 @@ func (node *ServiceNode) getPID() *int32 {
 }
 
 func (node *ServiceNode) isRunning() bool {
-	if node.cmd == nil || node.cmd.Process == nil {
+	if node.done == nil {
 		return false
 	}
-	pid := int32(node.cmd.Process.Pid) // nolint: gosec
-	p, err := process.NewProcess(pid)
-	if err != nil {
+	select {
+	case <-node.done:
 		return false
+	default:
+		return true
 	}
-	running, err := p.IsRunning()
-	if err != nil {
-		return false
-	}
-
-	return running
 }
 
 func (node *ServiceNode) string(level int) string {
@@ -307,7 +346,9 @@ func (node *ServiceNode) string(level int) string {
 		str.WriteString(indent.String())
 		str.WriteString("Children:\n")
 		for _, child := range node.Children {
+			child.mu.Lock()
 			str.WriteString(child.string(level + 1))
+			child.mu.Unlock()
 		}
 	}
 
@@ -347,7 +388,9 @@ func (node *ServiceNode) start(ctx context.Context) error {
 		err = cmd.Start()
 		if err == nil {
 			node.cmd = cmd
+			node.done = make(chan struct{})
 			node.logger.Info("service has started successfully")
+			go node.wait(cmd, node.done)
 			return nil
 		}
 
@@ -364,43 +407,47 @@ func (node *ServiceNode) start(ctx context.Context) error {
 		node.Command, node.MaxRetries, lastErr)
 }
 
+// wait reaps the process as soon as it exits, whatever the reason, then closes
+// done. Without it, an exited process would remain a zombie on Unix.
+func (node *ServiceNode) wait(cmd *exec.Cmd, done chan<- struct{}) {
+	defer close(done)
+
+	err := cmd.Wait()
+	if err != nil {
+		node.logger.Info("service has exited", slog.String("status", err.Error()))
+		return
+	}
+	node.logger.Info("service has exited")
+}
+
 func (node *ServiceNode) stop(ctx context.Context) {
-	if node.Command == "" || !node.isRunning() {
+	if !node.isRunning() {
 		return
 	}
-	pid := int32(node.cmd.Process.Pid) // nolint: gosec
-	p, err := process.NewProcess(pid)
-	if err != nil {
-		return
-	}
+	proc := node.cmd.Process
 
-	err = p.Terminate()
-	if err != nil {
-		node.logger.Warn("failed to terminate", slog.String("error", err.Error()))
-		err = p.Kill()
-		if err != nil {
-			node.logger.Error("failed to kill", slog.String("error", err.Error()))
+	if ctx.Err() == nil {
+		err := proc.Signal(syscall.SIGTERM)
+		if err == nil {
+			select {
+			case <-node.done:
+				return
+			case <-ctx.Done():
+				node.logger.Warn("stop timed out, force killing")
+			}
+		} else {
+			// SIGTERM cannot be sent on Windows.
+			node.logger.Debug("failed to terminate, killing", slog.String("error", err.Error()))
 		}
-		return
 	}
 
-	done := make(chan struct{})
-	go func() {
-		err := node.cmd.Wait()
-		if err != nil {
-			node.logger.Warn("failed to wait", slog.String("error", err.Error()))
-		}
-		close(done)
-	}()
-
+	err := proc.Kill()
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		node.logger.Error("failed to kill", slog.String("error", err.Error()))
+	}
 	select {
-	case <-done:
-	case <-ctx.Done():
-		node.logger.Warn("stop timed out, force killing", slog.String("service", node.Name))
-		err = p.Kill()
-		if err != nil {
-			node.logger.Error("failed to kill", slog.String("error", err.Error()))
-		}
-		<-done
+	case <-node.done:
+	case <-time.After(killTimeout):
+		node.logger.Error("process is still running after kill")
 	}
 }
