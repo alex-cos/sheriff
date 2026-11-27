@@ -1,6 +1,6 @@
 # Sheriff
 
-[![Go Version](https://img.shields.io/badge/Go-1.23%2B-blue)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.24%2B-blue)](https://go.dev/)
 [![Test Status](https://github.com/alex-cos/sheriff/actions/workflows/test.yml/badge.svg)](https://github.com/alex-cos/sheriff/actions/workflows/test.yml)
 [![Codecov](https://codecov.io/gh/alex-cos/sheriff/branch/main/graph/badge.svg)](https://codecov.io/gh/alex-cos/sheriff)
 [![Lint Status](https://github.com/alex-cos/sheriff/actions/workflows/lint.yml/badge.svg)](https://github.com/alex-cos/sheriff/actions/workflows/lint.yml)
