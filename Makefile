@@ -12,7 +12,7 @@ BUILD_VERSION  ?= 0.0.0
 BINARY_EXT     := ""
 
 ifeq ($(BUILD_VERSION), 0.0.0)
-	ifdef  $(SHORT_TAG_NAME)
+	ifneq ($(SHORT_TAG_NAME),)
 		BUILD_VERSION = $(SHORT_TAG_NAME)
 	else 
 	  BUILD_VERSION = 1.0.0
@@ -37,10 +37,12 @@ clean:
 .PHONY: install-tools
 install-tools:
 	$(GO) install golang.org/x/tools/cmd/godoc@latest
+	$(GO) install github.com/go-delve/delve/cmd/dlv@latest
 	$(GO) install github.com/go-critic/go-critic/cmd/gocritic@latest
 	$(GO) install golang.org/x/tools/cmd/deadcode@latest
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | \
-		sh -s -- -b $(go env GOPATH)/bin v2.12.2
+	$(GO) install github.com/chmouel/go-better-html-coverage@latest
+	curl -sSfL https://golangci-lint.run/install.sh | \
+		sh -s -- -b $$(go env GOPATH)/bin latest
 
 $(VENDOR):
 	$(GO) mod vendor
@@ -52,46 +54,43 @@ build: $(VENDOR)
 
 .PHONY: lint
 lint: $(VENDOR)
-	mkdir ./tmp 2>/dev/null || true
+	mkdir -p ./tmp 2>/dev/null
 	$(GOLINT) run \
-		--issues-exit-code=0 \
-		--output.checkstyle.path=stdout \
-		--show-stats=false \
-		./... \
-		| \
-		tee ./tmp/lintreport.xml
+	  --allow-parallel-runners \
+		--output.text.path=stdout \
+		--output.checkstyle.path=./tmp/lintreport.xml \
+		--output.html.path=./tmp/lintreport.html \
+		--show-stats=true \
+		./...
 
 .PHONY: test
 test: $(VENDOR)
+	$(GO) clean -testcache
 	$(GO) test \
-		-p 1 \
 		-timeout $(TEST_TIMEOUT) \
 		./...
 
 .PHONY: test-short
 test-short: $(VENDOR)
+	$(GO) clean -testcache
 	$(GO) test \
 		-short \
-		-p 1 \
 		-timeout $(TEST_TIMEOUT) \
 		./...
 
 .PHONY: test-cover
 test-cover: $(VENDOR)
-	mkdir ./tmp/coverage 2>/dev/null || true
+	mkdir -p ./tmp 2>/dev/null
+	$(GO) clean -testcache
 	$(GO) test \
-		-short \
-		-p 1 \
 		-timeout $(TEST_TIMEOUT) \
-		-coverprofile tmp/coverage/coverage.out \
+		-coverprofile ./tmp/coverage.out \
 		-covermode=count \
 		-json \
-		./... 1>tmp/coverage/report.json \
-		|| true
-	$(GO) tool cover \
-		-html tmp/coverage/coverage.out \
-		-o tmp/coverage/coverage.html \
-		|| true
+		./... 1>./tmp/report.json
+	go-better-html-coverage -n \
+		-profile ./tmp/coverage.out \
+		-o ./tmp/coverage.html
 
 .PHONY: critic
 critic: $(VENDOR)

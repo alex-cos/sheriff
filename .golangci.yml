@@ -427,11 +427,6 @@ linters:
           - noctx
           - perfsprint
           - prealloc
-    # Which file paths to exclude: they will be analyzed, but issues from them won't be reported.
-    # Default: []
-    paths:
-      - vendor
-      - tmp
     warn-unused: true
 
 issues:
