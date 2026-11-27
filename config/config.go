@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -37,15 +39,20 @@ type ServiceConfig struct {
 	RestartDeps bool     `yaml:"restartDeps"`
 }
 
-// Load reads a YAML file, unmarshals it into the Config struct, and runs validation.
+// Load reads a YAML file, decodes it into the Config struct, and runs
+// validation. Unknown keys are rejected.
 func (c *Config) Load(filename string) error {
 	yamlFile, err := os.ReadFile(filename)
 	if err != nil {
 		return fmt.Errorf("failed to read configuration file '%s': %w", filename, err)
 	}
 
-	err = yaml.Unmarshal(yamlFile, c)
-	if err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(yamlFile))
+	decoder.KnownFields(true)
+
+	// io.EOF means the file is empty, which is left to the validation.
+	err = decoder.Decode(c)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("failed to decode configuration file '%s': %w", filename, err)
 	}
 
@@ -60,7 +67,7 @@ func (c *Config) GracePeriod() time.Duration {
 
 // Validate checks that the configuration is consistent: at least one service,
 // valid log level, non-negative timeouts, unique non-empty service names,
-// and every service has a command.
+// every service has a command, and dependencies refer to declared services.
 func (c *Config) Validate() error {
 	if len(c.Services) == 0 {
 		return errors.New("configuration must define at least one service")
@@ -92,6 +99,26 @@ func (c *Config) Validate() error {
 
 		if s.Command == "" {
 			return fmt.Errorf("service '%s': command is required", s.Name)
+		}
+	}
+
+	// All the names must be known first: a service may depend on a later one.
+	return c.validateDependencies(names)
+}
+
+// validateDependencies checks that each service only depends on declared
+// services, and lists each of them once.
+func (c *Config) validateDependencies(names map[string]bool) error {
+	for _, s := range c.Services {
+		seen := make(map[string]bool, len(s.DependsOn))
+		for _, dep := range s.DependsOn {
+			if !names[dep] {
+				return fmt.Errorf("service '%s': unknown dependency '%s'", s.Name, dep)
+			}
+			if seen[dep] {
+				return fmt.Errorf("service '%s': duplicate dependency '%s'", s.Name, dep)
+			}
+			seen[dep] = true
 		}
 	}
 

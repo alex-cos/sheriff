@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -147,6 +149,83 @@ func TestConfig_Load(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "invalid logLevel")
 	})
+}
+
+func TestConfig_Validate_Dependencies(t *testing.T) {
+	t.Parallel()
+
+	validate := func(dependsOn ...string) error {
+		cfg := config.Config{
+			Services: []config.ServiceConfig{
+				{Name: "api", Command: "echo", DependsOn: dependsOn},
+				// Declared after its dependent on purpose.
+				{Name: "db", Command: "echo"},
+			},
+		}
+		return cfg.Validate()
+	}
+
+	t.Run("declared later", func(t *testing.T) {
+		t.Parallel()
+
+		assert.NoError(t, validate("db"))
+	})
+
+	t.Run("unknown dependency", func(t *testing.T) {
+		t.Parallel()
+
+		assert.ErrorContains(t, validate("dbb"), "service 'api': unknown dependency 'dbb'")
+	})
+
+	t.Run("duplicate dependency", func(t *testing.T) {
+		t.Parallel()
+
+		assert.ErrorContains(t, validate("db", "db"), "service 'api': duplicate dependency 'db'")
+	})
+}
+
+func TestConfig_Load_Strict(t *testing.T) {
+	t.Parallel()
+
+	load := func(t *testing.T, content string) error {
+		t.Helper()
+
+		filename := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(filename, []byte(content), 0o600))
+
+		var cfg config.Config
+		return cfg.Load(filename)
+	}
+
+	for name, tc := range map[string]struct{ content, field string }{
+		"global":  {"monitr: {restart: true}\nservices: [{name: a, command: b}]\n", "monitr"},
+		"monitor": {"monitor: {restrat: true}\nservices: [{name: a, command: b}]\n", "restrat"},
+		"service": {"services: [{name: a, command: b, restart_deps: true}]\n", "restart_deps"},
+		"case":    {"services: [{name: a, command: b, dependson: [c]}]\n", "dependson"},
+	} {
+		t.Run("unknown key: "+name, func(t *testing.T) {
+			t.Parallel()
+
+			err := load(t, tc.content)
+			require.ErrorContains(t, err, "failed to decode configuration file")
+			assert.ErrorContains(t, err, "field "+tc.field+" not found")
+		})
+	}
+
+	t.Run("empty file", func(t *testing.T) {
+		t.Parallel()
+
+		assert.ErrorContains(t, load(t, ""), "at least one service")
+	})
+}
+
+func TestConfig_Load_ShippedFiles(t *testing.T) {
+	t.Parallel()
+
+	for _, filename := range []string{"../config.yaml", "../testdata/config.yaml"} {
+		var cfg config.Config
+		assert.NoError(t, cfg.Load(filename), filename)
+	}
 }
 
 func TestConfig_GracePeriod(t *testing.T) {
