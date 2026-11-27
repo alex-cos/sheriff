@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/alex-cos/sheriff/config"
 	"github.com/stretchr/testify/assert"
@@ -146,4 +147,17 @@ func TestConfig_Load(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "invalid logLevel")
 	})
+}
+
+func TestConfig_GracePeriod(t *testing.T) {
+	t.Parallel()
+
+	for stopTimeout, expected := range map[time.Duration]time.Duration{
+		0:                5 * time.Second,
+		time.Second:      5 * time.Second,
+		30 * time.Second: 30 * time.Second,
+	} {
+		cfg := config.Config{StopTimeout: stopTimeout}
+		assert.Equal(t, expected, cfg.GracePeriod(), "stopTimeout=%s", stopTimeout)
+	}
 }

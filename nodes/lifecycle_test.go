@@ -205,3 +205,34 @@ func TestServiceNode_Stop_Timeout(t *testing.T) {
 	assert.False(t, root.Find("api").IsRunning(), "api should be force-killed")
 	assert.False(t, root.Find("db").IsRunning(), "db should be stopped after the timeout")
 }
+
+// A dependency ignoring SIGTERM must not block a restart. Only Unix can hang
+// here, as processes are always killed at once on Windows.
+func TestServiceNode_RestartStopped_StubbornDependency(t *testing.T) {
+	t.Parallel()
+
+	app := helperService("app", helperExit, "db")
+	app.RestartDeps = true
+	root, logs := newTree(t, app, helperService("db", helperStubben))
+	root.Find("app").StopTimeout = time.Second
+	require.NoError(t, root.Start(t.Context()))
+	// Leave the helper time to ignore SIGTERM (relevant on Unix only).
+	time.Sleep(500 * time.Millisecond)
+	waitExit(t, root.Find("app"))
+
+	restarted := make(chan struct{})
+	go func() {
+		defer close(restarted)
+		root.RestartStopped(t.Context())
+	}()
+	select {
+	case <-restarted:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "restart is blocked by the dependency")
+	}
+
+	assert.True(t, root.Find("db").IsRunning(), "the stop deadline must not kill the new process")
+	assert.Equal(t,
+		[]string{"db", "app", "db", "app"},
+		logs.names(t, "service has started successfully"))
+}

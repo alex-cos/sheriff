@@ -32,6 +32,9 @@ type ServiceNode struct {
 	Parent      *ServiceNode
 	Children    []*ServiceNode
 	RestartDeps bool
+	// StopTimeout is the time given to the dependencies to stop gracefully when
+	// they are restarted along with this service.
+	StopTimeout time.Duration
 	cmd         *exec.Cmd
 	done        chan struct{} // closed once the process of cmd has exited
 	logger      *slog.Logger
@@ -76,6 +79,7 @@ func NewServiceNodes(logger *slog.Logger, config *config.Config) (*ServiceNode, 
 		node.Argument = service.Argument
 		node.MaxRetries = service.MaxRetries
 		node.RestartDeps = service.RestartDeps
+		node.StopTimeout = config.GracePeriod()
 		if node.MaxRetries <= 0 {
 			node.MaxRetries = 3
 		}
@@ -285,16 +289,26 @@ func (node *ServiceNode) restartIfStopped(ctx context.Context) {
 	node.logger.Warn("service is not running, restarting")
 
 	if node.RestartDeps {
-		list := node.ordered()
-		dependencies := list[:len(list)-1]
-		for _, dep := range slices.Backward(dependencies) {
-			dep.stopSelf(ctx)
-		}
-		for _, dep := range dependencies {
-			dep.restart(ctx)
-		}
+		node.restartDependencies(ctx)
 	}
 	node.restart(ctx)
+}
+
+func (node *ServiceNode) restartDependencies(ctx context.Context) {
+	list := node.ordered()
+	dependencies := list[:len(list)-1]
+
+	// The deadline applies to the stop only: the context given to restart also
+	// bounds the lifetime of the new processes.
+	stopCtx, cancel := context.WithTimeout(ctx, node.StopTimeout)
+	defer cancel()
+
+	for _, dep := range slices.Backward(dependencies) {
+		dep.stopSelf(stopCtx)
+	}
+	for _, dep := range dependencies {
+		dep.restart(ctx)
+	}
 }
 
 func (node *ServiceNode) restart(ctx context.Context) {

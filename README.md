@@ -110,6 +110,6 @@ make clean       # clean build artifacts
 
 - **Dependency graph**: services are started in dependency order (dependencies first) and stopped in reverse. A dependency shared by several services is started once, before all of them, and stopped after all of them. Circular dependencies are detected and rejected at startup.
 - **Process supervision**: each process is awaited by Sheriff, so its exit is detected without relying on its PID.
-- **Stop timeout**: once `stopTimeout` has expired, every service still running is force-killed.
+- **Stop timeout**: once `stopTimeout` has expired, every service still running is force-killed. It also applies when dependencies are stopped to be restarted (`restartDeps`).
 - **Thread safety**: internal data structures are protected by mutexes for safe concurrent access (monitor goroutine + signal handler).
 - **Configuration validation**: the config file is validated on load (required fields, duplicate names, invalid log levels, etc.).

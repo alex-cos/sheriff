@@ -29,10 +29,7 @@ func action(c context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	stopTimeout := config.StopTimeout
-	if stopTimeout.Seconds() < 5 {
-		stopTimeout = 5 * time.Second
-	}
+	stopTimeout := config.GracePeriod()
 
 	err = root.Start(c)
 	if err != nil {

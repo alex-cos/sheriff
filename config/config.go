@@ -9,6 +9,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// minGracePeriod is the shortest time given to services to stop gracefully.
+const minGracePeriod = 5 * time.Second
+
 // Config represents the top-level application configuration loaded from a YAML file.
 type Config struct {
 	StopTimeout time.Duration   `yaml:"stopTimeout"`
@@ -47,6 +50,12 @@ func (c *Config) Load(filename string) error {
 	}
 
 	return c.Validate()
+}
+
+// GracePeriod returns the time given to services to stop gracefully before
+// being killed: StopTimeout, but never less than 5 seconds.
+func (c *Config) GracePeriod() time.Duration {
+	return max(c.StopTimeout, minGracePeriod)
 }
 
 // Validate checks that the configuration is consistent: at least one service,
